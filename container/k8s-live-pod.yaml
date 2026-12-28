@@ -1,0 +1,55 @@
+# Live Shrine + put.gd pod for the lab VNC wall (port 5900) and HTTP upload receiver (port 8080).
+# Pure TCG emulation: requires no /dev/kvm, no privileged mode, and no hostPath volumes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shrine-putgd-live
+  namespace: runs
+  labels:
+    app: shrine-putgd
+    mode: live
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: shrine-putgd
+        mode: live
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shrine
+          image: ghcr.io/putgd/put.gd-holyc:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PUTGD_MODE
+              value: "live"
+            - name: PUTGD_RAM_MB
+              value: "512"
+          ports:
+            - name: vnc
+              containerPort: 5900
+              protocol: TCP
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

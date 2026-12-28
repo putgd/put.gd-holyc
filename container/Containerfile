@@ -1,0 +1,47 @@
+# Stateless QEMU-in-a-container runner for Shrine (TempleOS) + put.gd in HolyC.
+# Uses pure TCG emulation (no /dev/kvm required) so it runs on any Kubernetes worker.
+FROM docker.io/library/debian:bookworm-slim
+
+ARG SHRINE_VERSION=v5.05.1
+ARG SHRINE_ISO_URL=https://github.com/minexew/Shrine/releases/download/v5.05.1/Shrine-v5051.iso
+ARG SHRINE_ISO_SHA256=c64013e89f36095678affa9ef77fb0ad09db622e9f22e50fd46ca4636779dc2c
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates \
+       curl \
+       python3 \
+       python3-pil \
+       qemu-system-x86 \
+       xorriso \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 shrine \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash shrine \
+    && mkdir -p /opt/putgd/src /opt/putgd/iso /var/tmp/putgd \
+    && chown -R 1000:1000 /opt/putgd /var/tmp/putgd
+
+RUN curl -fsSL "${SHRINE_ISO_URL}" -o /opt/putgd/iso/Shrine.iso \
+    && echo "${SHRINE_ISO_SHA256}  /opt/putgd/iso/Shrine.iso" | sha256sum -c -
+
+COPY src/ /opt/putgd/src/
+COPY relay/putgd_relay.py /opt/putgd/putgd_relay.py
+COPY container/qmp_driver.py /opt/putgd/qmp_driver.py
+COPY container/entrypoint.py /opt/putgd/entrypoint.py
+
+RUN xorriso -as mkisofs -R -J -V "PUTGD_SRC" -o /opt/putgd/iso/putgd-src.iso /opt/putgd/src \
+    && chmod +x /opt/putgd/putgd_relay.py /opt/putgd/qmp_driver.py /opt/putgd/entrypoint.py \
+    && chown -R 1000:1000 /opt/putgd /var/tmp/putgd
+
+USER 1000:1000
+WORKDIR /opt/putgd
+
+EXPOSE 5900 8080
+
+ENV PUTGD_MODE=live \
+    PUTGD_RELAY_PORT=8080 \
+    PUTGD_VNC_DISPLAY=:0 \
+    PUTGD_QMP_SOCK=/var/tmp/putgd/qmp.sock \
+    PUTGD_OUTPUT_DIR=/var/tmp/putgd/uploads \
+    PUTGD_ARTIFACTS_DIR=/var/tmp/putgd/artifacts
+
+ENTRYPOINT ["python3", "-u", "/opt/putgd/entrypoint.py"]
