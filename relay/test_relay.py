@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.server
 import json
 import struct
 import tempfile
@@ -119,7 +120,7 @@ class RelayTests(unittest.TestCase):
         fake_resp.__enter__.return_value = fake_resp
         fake_resp.__exit__.return_value = False
 
-        with mock.patch("urllib.request.urlopen", return_value=fake_resp) as mocked:
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=fake_resp) as mocked:
             url = putgd_relay.forward_upload(
                 png,
                 "shot.png",
@@ -132,6 +133,80 @@ class RelayTests(unittest.TestCase):
             sent_req = mocked.call_args.args[0]
             self.assertEqual(sent_req.get_header("Authorization"), "example-test-token")
             self.assertIn("multipart/form-data", sent_req.get_header("Content-type"))
+
+    def test_forward_requires_https_by_default(self) -> None:
+        png = make_test_png(8, 8)
+        with self.assertRaises(ValueError):
+            putgd_relay.forward_upload(
+                png,
+                "shot.png",
+                "http://127.0.0.1:9/upload",
+                "raw",
+                "Authorization",
+                "example-test-token",
+            )
+
+    def test_forward_blocks_cross_origin_redirect_with_credentials(self) -> None:
+        png = make_test_png(8, 8)
+        leaked_headers: list[str | None] = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                leaked_headers.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"http://sink.invalid/ok")
+
+            def do_GET(self) -> None:  # noqa: N802
+                leaked_headers.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"http://sink.invalid/ok")
+
+        sink_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        sink_port = sink_srv.server_address[1]
+        sink_thread = threading.Thread(target=sink_srv.serve_forever, daemon=True)
+        sink_thread.start()
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{sink_port}/steal")
+                self.end_headers()
+
+        redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_port = redir_srv.server_address[1]
+        redir_thread = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        redir_thread.start()
+
+        try:
+            with self.assertRaises(ValueError):
+                putgd_relay.forward_upload(
+                    png,
+                    "shot.png",
+                    f"http://127.0.0.1:{redir_port}/upload",
+                    "raw",
+                    "Authorization",
+                    "Bearer synthetic-test-cred",
+                    allow_insecure=True,
+                )
+            self.assertEqual(leaked_headers, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            sink_srv.shutdown()
+            sink_srv.server_close()
+            redir_thread.join(timeout=5)
+            sink_thread.join(timeout=5)
 
 
 if __name__ == "__main__":

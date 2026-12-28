@@ -107,10 +107,10 @@ U0 PutGDRedactRect(CDC *dc, I64 x, I64 y, I64 w, I64 h, U8 fill_color = BLACK)
   }
 }
 
-// Applies a matched character span [col_start..col_end) on screen row scr_row,
-// checking window clipping and gr.win_z_buf visibility.
-static I64 PutGDRedactVisibleCells(CDC *dc, CTask *task,
-    I64 scr_row, I64 col_start, I64 col_end, I64 crop_x, I64 crop_y)
+// Collects visible glyph-cell runs for a matched character span [col_start..col_end)
+// on screen row scr_row into out_boxes, checking window bounds and gr.win_z_buf.
+static I64 PutGDCollectVisibleCells(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_boxes,
+    CTask *task, I64 scr_row, I64 col_start, I64 col_end, I64 crop_x, I64 crop_y)
 {
   I64 c, run_start = -1, spans = 0;
   I64 px, py, pw, ph;
@@ -149,7 +149,13 @@ static I64 PutGDRedactVisibleCells(CDC *dc, CTask *task,
       py = scr_row * FONT_HEIGHT - crop_y;
       pw = (c - run_start) * FONT_WIDTH;
       ph = FONT_HEIGHT;
-      PutGDRedactRect(dc, px, py, pw, ph, BLACK);
+      if (*box_cnt < max_boxes) {
+        out_boxes[*box_cnt].x = px;
+        out_boxes[*box_cnt].y = py;
+        out_boxes[*box_cnt].w = pw;
+        out_boxes[*box_cnt].h = ph;
+        (*box_cnt)++;
+      }
       spans++;
       run_start = -1;
     }
@@ -157,14 +163,14 @@ static I64 PutGDRedactVisibleCells(CDC *dc, CTask *task,
   return spans;
 }
 
-// Scans a single string for email addresses and secret tokens, blacking out
-// their visible glyph cells on dc. Returns number of sensitive spans covered.
-static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
-    I64 base_col, I64 scr_row, I64 crop_x, I64 crop_y)
+// Scans a single string for email addresses and secret tokens, recording
+// their visible glyph-cell rectangles into out_boxes. Returns number of sensitive spans.
+static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_boxes,
+    CTask *task, U8 *s, I64 base_col, I64 scr_row, I64 crop_x, I64 crop_y)
 {
   I64 len = StrLen(s);
   I64 i = 0, hits = 0;
-  I64 l, r, k, v, last_dot, pref_len, kv_len;
+  I64 l, r, k, v, last_dot, pref_len, kv_len, quote_ch;
   Bool tld_ok, matched;
 
   while (i < len) {
@@ -197,7 +203,7 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
         }
       }
       if (l < i && tld_ok && s[i + 1] != '.' && s[i + 1] != '-') {
-        if (PutGDRedactVisibleCells(dc, task, scr_row,
+        if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
               base_col + l, base_col + r, crop_x, crop_y) > 0)
           hits++;
         i = r;
@@ -225,7 +231,7 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
         while (r < len && PutGDIsTokenChar(s[r]))
           r++;
         if ((r - (i + pref_len)) >= 8) {
-          if (PutGDRedactVisibleCells(dc, task, scr_row,
+          if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
                 base_col + i, base_col + r, crop_x, crop_y) > 0)
             hits++;
           i = r;
@@ -242,7 +248,7 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
         while (r < len && PutGDIsTokenChar(s[r]))
           r++;
         if ((r - v) >= 8) {
-          if (PutGDRedactVisibleCells(dc, task, scr_row,
+          if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
                 base_col + v, base_col + r, crop_x, crop_y) > 0)
             hits++;
           i = r;
@@ -251,6 +257,7 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
       }
 
       // 4. Key-value secrets: token=, secret=, api_key=, apikey=, password=
+      // Supports unquoted (token=abc123) and quoted (password="abc123", token='abc123') values.
       if (!matched) {
         kv_len = 0;
         if (PutGDStartsWithCI(s + i, "password=")) kv_len = 9;
@@ -261,15 +268,30 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
 
         if (kv_len > 0) {
           v = i + kv_len;
-          r = v;
-          while (r < len && s[r] > ' ' && s[r] != '"' && s[r] != '\'' &&
-                 s[r] != ',' && s[r] != ';' && s[r] != '\\')
-            r++;
+          quote_ch = 0;
+          if (v < len && (s[v] == '"' || s[v] == '\'')) {
+            quote_ch = s[v];
+            v++;
+            r = v;
+            while (r < len && s[r] != quote_ch) {
+              if (s[r] == '\\' && r + 1 < len && (s[r + 1] == quote_ch || s[r + 1] == '\\'))
+                r += 2;
+              else
+                r++;
+            }
+          } else {
+            r = v;
+            while (r < len && s[r] > ' ' && s[r] != '"' && s[r] != '\'' &&
+                   s[r] != ',' && s[r] != ';' && s[r] != '\\')
+              r++;
+          }
           if ((r - v) >= 4) {
-            if (PutGDRedactVisibleCells(dc, task, scr_row,
+            if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
                   base_col + v, base_col + r, crop_x, crop_y) > 0)
               hits++;
             i = r;
+            if (quote_ch && i < len && s[i] == quote_ch)
+              i++;
             matched = TRUE;
           }
         }
@@ -283,20 +305,22 @@ static I64 PutGDScanLineAndRedact(CDC *dc, CTask *task, U8 *s,
   return hits;
 }
 
-// Ring-0 DolDoc (CDoc) Quick Redact: scans every visible Core0 task's live
-// CDoc entries and blacks out detected emails and secret tokens on dc.
-// Returns the total number of redacted items.
-I64 PutGDQuickRedact(CDC *dc, I64 crop_x = 0, I64 crop_y = 0)
+// Ring-0 DolDoc (CDoc) scanner: walks every visible Core0 task's live CDoc
+// entries and records the crop-relative bounding boxes of detected emails and
+// secret tokens into out_boxes. Returns the number of sensitive spans detected.
+I64 PutGDScanQuickRedactBoxes(CPutGDRect *out_boxes, I64 max_boxes,
+    I64 *out_box_cnt, I64 crop_x = 0, I64 crop_y = 0)
 {
   CTask *task, *start_task;
   CDoc *doc;
   CDocEntry *e;
   Bool unlock;
-  I64 guard = 0, total_hits = 0;
+  I64 guard = 0, total_hits = 0, box_cnt = 0;
   I64 scr_row, base_col;
 
-  putgd_last_box_cnt = 0;
-  if (!dc || !dc->body)
+  if (out_box_cnt)
+    *out_box_cnt = 0;
+  if (!out_boxes || max_boxes <= 0)
     return 0;
 
   start_task = task = sys_winmgr_task;
@@ -321,8 +345,8 @@ I64 PutGDQuickRedact(CDC *dc, I64 crop_x = 0, I64 crop_y = 0)
                       (e->y - doc->top_line_num);
             base_col = task->win_left + (task->scroll_x >> 3) +
                        (e->x - doc->line_start_col);
-            total_hits += PutGDScanLineAndRedact(dc, task, e->tag,
-                            base_col, scr_row, crop_x, crop_y);
+            total_hits += PutGDScanLineToBoxes(out_boxes, &box_cnt, max_boxes,
+                            task, e->tag, base_col, scr_row, crop_x, crop_y);
           }
           e = e->next;
         }
@@ -334,7 +358,41 @@ I64 PutGDQuickRedact(CDC *dc, I64 crop_x = 0, I64 crop_y = 0)
     task = task->next_task;
   } while (task && task != start_task);
 
+  if (out_box_cnt)
+    *out_box_cnt = box_cnt;
   return total_hits;
+}
+
+// Applies a previously snapshotted list of redaction boxes onto dc.
+// Returns the number of boxes that intersected dc.
+I64 PutGDApplyRedactBoxes(CDC *dc, CPutGDRect *boxes, I64 box_cnt)
+{
+  I64 i, applied = 0, prev_cnt;
+  if (!dc || !dc->body || !boxes || box_cnt <= 0)
+    return 0;
+  for (i = 0; i < box_cnt; i++) {
+    prev_cnt = putgd_last_box_cnt;
+    PutGDRedactRect(dc, boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h, BLACK);
+    if (putgd_last_box_cnt > prev_cnt)
+      applied++;
+  }
+  return applied;
+}
+
+// Ring-0 DolDoc (CDoc) Quick Redact: scans live visible tasks and immediately
+// blacks out detected emails and secret tokens on dc.
+I64 PutGDQuickRedact(CDC *dc, I64 crop_x = 0, I64 crop_y = 0)
+{
+  CPutGDRect boxes[PUTGD_MAX_REDACT_BOXES];
+  I64 box_cnt = 0, hits;
+
+  putgd_last_box_cnt = 0;
+  if (!dc || !dc->body)
+    return 0;
+
+  hits = PutGDScanQuickRedactBoxes(boxes, PUTGD_MAX_REDACT_BOXES, &box_cnt, crop_x, crop_y);
+  PutGDApplyRedactBoxes(dc, boxes, box_cnt);
+  return hits;
 }
 
 // Interactive manual rectangle redaction editor over a captured CDC.

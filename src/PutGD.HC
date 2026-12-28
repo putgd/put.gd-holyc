@@ -27,7 +27,11 @@ static CDC *putgd_cur_dc = NULL;
 static I64 putgd_cur_crop_x = 0;
 static I64 putgd_cur_crop_y = 0;
 static I64 putgd_cur_redacts = 0;
-static U8 putgd_status_msg[160] = "Ready. Capture a screen or region to begin.";
+static CPutGDRect putgd_pending_boxes[PUTGD_MAX_REDACT_BOXES];
+static I64 putgd_pending_box_cnt = 0;
+static I64 putgd_pending_span_cnt = 0;
+static Bool putgd_pending_applied = FALSE;
+static U8 putgd_status_msg[384] = "Ready. Capture a screen or region to begin.";
 
 class CPutGDSettingsForm {
   U8 host[128] format "$$DA-P,LEN=127,A=\"Upload Host :%s\"$$\n";
@@ -44,6 +48,9 @@ U0 PutGDFreeCurrent()
   putgd_cur_crop_x = 0;
   putgd_cur_crop_y = 0;
   putgd_cur_redacts = 0;
+  putgd_pending_box_cnt = 0;
+  putgd_pending_span_cnt = 0;
+  putgd_pending_applied = FALSE;
 }
 
 U0 PutGDEditSettings()
@@ -53,11 +60,17 @@ U0 PutGDEditSettings()
   sf->port = putgd_upload_port;
   StrCpy(sf->path, putgd_upload_path);
   if (PopUpForm(sf)) {
-    StrCpy(putgd_upload_host, sf->host);
-    putgd_upload_port = sf->port;
-    StrCpy(putgd_upload_path, sf->path);
-    StrPrint(putgd_status_msg, "Endpoint updated: http://%s:%d%s",
-             putgd_upload_host, putgd_upload_port, putgd_upload_path);
+    if (!PutGDValidateHost(sf->host) || !PutGDValidatePath(sf->path) ||
+        sf->port < 1 || sf->port > 65535) {
+      StrCpy(putgd_status_msg, "Invalid endpoint (check host, port 1..65535, /path).");
+    } else {
+      StrCpy(putgd_upload_host, sf->host);
+      putgd_upload_port = sf->port;
+      StrCpy(putgd_upload_path, sf->path);
+      // Bounded: max 25 + 127 + 5 + 127 = 284 bytes < sizeof(putgd_status_msg) (384)
+      StrPrint(putgd_status_msg, "Endpoint updated: http://%s:%d%s",
+               putgd_upload_host, putgd_upload_port, putgd_upload_path);
+    }
   }
   Free(sf);
 }
@@ -107,6 +120,11 @@ I64 PutGDCaptureAndUpload(Bool do_redact = TRUE,
   PutGDFreeCurrent();
   putgd_cur_dc = dc;
   putgd_cur_redacts = redacts;
+  putgd_pending_applied = do_redact;
+  if (!do_redact) {
+    putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
+      putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
+  }
   return rc;
 }
 
@@ -130,10 +148,11 @@ U0 PutGD()
       PUTGD_DLR, PUTGD_DLR, PUTGD_DLR, PUTGD_DLR, PUTGD_DLR, PUTGD_DLR,
       PUTGD_DLR, PUTGD_DLR, PUTGD_DLR, PUTGD_DLR);
 
-    DocPrint(menu, "Endpoint : %cFG,3%chttp://%s:%d%s%cFG%c\n",
-             PUTGD_DLR, PUTGD_DLR,
-             putgd_upload_host, putgd_upload_port, putgd_upload_path,
-             PUTGD_DLR, PUTGD_DLR);
+    DocPrint(menu, "Endpoint : %cFG,3%chttp://", PUTGD_DLR, PUTGD_DLR);
+    PutGDDocPrintLiteral(menu, putgd_upload_host);
+    DocPrint(menu, ":%d", putgd_upload_port);
+    PutGDDocPrintLiteral(menu, putgd_upload_path);
+    DocPrint(menu, "%cFG%c\n", PUTGD_DLR, PUTGD_DLR);
 
     if (putgd_cur_dc) {
       DocPrint(menu, "Buffer   : %cFG,2%c%dx%d ready%cFG%c (redacted: %d)\n",
@@ -146,12 +165,14 @@ U0 PutGD()
     }
 
     if (putgd_last_url[0]) {
-      DocPrint(menu, "Last URL : %cFG,1%c%s%cFG%c\n",
-               PUTGD_DLR, PUTGD_DLR, putgd_last_url, PUTGD_DLR, PUTGD_DLR);
+      DocPrint(menu, "Last URL : %cFG,1%c", PUTGD_DLR, PUTGD_DLR);
+      PutGDDocPrintLiteral(menu, putgd_last_url);
+      DocPrint(menu, "%cFG%c\n", PUTGD_DLR, PUTGD_DLR);
     }
 
-    DocPrint(menu, "Status   : %cFG,6%c%s%cFG%c\n\n",
-             PUTGD_DLR, PUTGD_DLR, putgd_status_msg, PUTGD_DLR, PUTGD_DLR);
+    DocPrint(menu, "Status   : %cFG,6%c", PUTGD_DLR, PUTGD_DLR);
+    PutGDDocPrintLiteral(menu, putgd_status_msg);
+    DocPrint(menu, "%cFG%c\n\n", PUTGD_DLR, PUTGD_DLR);
 
     DocPrint(menu, "  %cBT,\"[1] Capture Screen\",LE=%d%c   ",
              PUTGD_DLR, PUTGD_ACT_CAPTURE_SCREEN, PUTGD_DLR);
@@ -186,10 +207,15 @@ U0 PutGD()
         Sleep(120);
         PutGDFreeCurrent();
         putgd_cur_dc = PutGDCaptureScreen();
-        if (putgd_cur_dc)
-          StrPrint(putgd_status_msg, "Captured %dx%d screen from gr.dc2.",
-                   putgd_cur_dc->width, putgd_cur_dc->height);
-        else
+        if (putgd_cur_dc) {
+          // Snapshot live CDoc redaction boxes at capture time so later Quick Redact
+          // always matches the exact pixels in putgd_cur_dc even if windows move/close.
+          putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
+            putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
+          putgd_pending_applied = FALSE;
+          StrPrint(putgd_status_msg, "Captured %dx%d screen (%d redactable span(s)).",
+                   putgd_cur_dc->width, putgd_cur_dc->height, putgd_pending_span_cnt);
+        } else
           StrCpy(putgd_status_msg, "Screen capture failed.");
         break;
 
@@ -197,11 +223,15 @@ U0 PutGD()
         Sleep(120);
         PutGDFreeCurrent();
         putgd_cur_dc = PutGDCaptureRegionInteractive(&putgd_cur_crop_x, &putgd_cur_crop_y);
-        if (putgd_cur_dc)
+        if (putgd_cur_dc) {
+          putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
+            putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt,
+            putgd_cur_crop_x, putgd_cur_crop_y);
+          putgd_pending_applied = FALSE;
           StrPrint(putgd_status_msg, "Captured %dx%d region at (%d,%d).",
                    putgd_cur_dc->width, putgd_cur_dc->height,
                    putgd_cur_crop_x, putgd_cur_crop_y);
-        else
+        } else
           StrCpy(putgd_status_msg, "Region capture cancelled.");
         break;
 
@@ -209,11 +239,22 @@ U0 PutGD()
         if (!putgd_cur_dc) {
           Sleep(120);
           putgd_cur_dc = PutGDCaptureScreen();
+          if (putgd_cur_dc) {
+            putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
+              putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
+            putgd_pending_applied = FALSE;
+          }
         }
         if (putgd_cur_dc) {
-          hits = PutGDQuickRedact(putgd_cur_dc, putgd_cur_crop_x, putgd_cur_crop_y);
-          putgd_cur_redacts += hits;
-          StrPrint(putgd_status_msg, "Quick Redact covered %d sensitive span(s).", hits);
+          if (putgd_pending_applied) {
+            StrCpy(putgd_status_msg, "Quick Redact already applied to current capture.");
+          } else {
+            putgd_last_box_cnt = 0;
+            hits = PutGDApplyRedactBoxes(putgd_cur_dc, putgd_pending_boxes, putgd_pending_box_cnt);
+            putgd_pending_applied = TRUE;
+            putgd_cur_redacts += hits;
+            StrPrint(putgd_status_msg, "Quick Redact covered %d box(es) from capture.", hits);
+          }
         }
         break;
 

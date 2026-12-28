@@ -3,7 +3,6 @@
 #ifndef PUTGD_HISTORY_HC
 #define PUTGD_HISTORY_HC
 
-#define PUTGD_DLR 0x24
 #define PUTGD_DIR_HOME "~/PutGD"
 #define PUTGD_DIR_RAM  "B:/PutGD"
 
@@ -79,6 +78,7 @@ U0 PutGDRecordHistory(CDC *dc, U8 *png_path, U8 *url, I64 redact_cnt)
   CDC *thumb;
   CSprite *sp;
   U8 hfile[128];
+  U8 esc_url[600];
 
   PutGDEnsureDir();
   PutGDHistoryPath(hfile, sizeof(hfile));
@@ -102,14 +102,22 @@ U0 PutGDRecordHistory(CDC *dc, U8 *png_path, U8 *url, I64 redact_cnt)
            PUTGD_DLR, PUTGD_DLR,
            dc->width, dc->height, redact_cnt);
 
-  if (png_path && png_path[0])
-    DocPrint(hdoc, "File : %s\n", png_path);
+  if (png_path && png_path[0]) {
+    DocPrint(hdoc, "File : ");
+    PutGDDocPrintLiteral(hdoc, png_path);
+    DocPrint(hdoc, "\n");
+  }
 
-  if (url && url[0]) {
-    DocPrint(hdoc, "Link : %cFG,1%c%s%cFG%c  ",
-             PUTGD_DLR, PUTGD_DLR, url, PUTGD_DLR, PUTGD_DLR);
-    DocPrint(hdoc, "%cBT,\"Copy URL\",LM=\"PutGDCopyToClip(\\\"%s\\\");\\n\"%c\n",
-             PUTGD_DLR, url, PUTGD_DLR);
+  if (url && url[0] && PutGDValidateUrl(url)) {
+    DocPrint(hdoc, "Link : %cFG,1%c", PUTGD_DLR, PUTGD_DLR);
+    PutGDDocPrintLiteral(hdoc, url);
+    DocPrint(hdoc, "%cFG%c  ", PUTGD_DLR, PUTGD_DLR);
+    if (PutGDEscapeMacroStr(esc_url, sizeof(esc_url), url)) {
+      DocPrint(hdoc, "%cBT,\"Copy URL\",LM=\"PutGDCopyToClip(\\\"%s\\\");\\n\"%c\n",
+               PUTGD_DLR, esc_url, PUTGD_DLR);
+    } else {
+      DocPrint(hdoc, "\n");
+    }
   } else {
     DocPrint(hdoc, "Link : (local only)\n");
   }
@@ -148,13 +156,16 @@ U0 PutGDOpenHistory()
   Ed(hfile);
 }
 
-// Generates next sequential local PNG filename under ~/PutGD/ (or B:/PutGD/).
+// Generates next unused sequential local PNG filename under ~/PutGD/ (or B:/PutGD/),
+// skipping any files already present from earlier sessions.
 U0 PutGDNextShotPath(U8 *out_path, I64 out_sz)
 {
   no_warn out_sz;
   PutGDEnsureDir();
-  putgd_shot_seq++;
-  StrPrint(out_path, "%s/shot_%04d.png", PutGDDir(), putgd_shot_seq);
+  do {
+    putgd_shot_seq++;
+    StrPrint(out_path, "%s/shot_%04d.png", PutGDDir(), putgd_shot_seq);
+  } while (FileFind(out_path) && putgd_shot_seq < 99999);
 }
 
 #endif

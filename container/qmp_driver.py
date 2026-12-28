@@ -379,12 +379,14 @@ def run_e2e(qmp_sock: str, relay_url: str, artifacts_dir: Path, src_dir: Path, m
         qmp.screendump(artifacts_dir / "01c-after-compile.png")
 
         # Render synthetic sensitive text first so we can capture the pre-redaction baseline via QMP
-        print("[e2e] rendering synthetic test window with test.user@example.org...", flush=True)
+        print("[e2e] rendering synthetic test window with email + unquoted & quoted secrets...", flush=True)
         qmp.type_text('DocClear; "=== put.gd Shrine Ring-0 E2E Proof ===\\n\\n";\n', char_delay=0.08)
         time.sleep(1.0)
         qmp.type_text('"Synthetic contact : test.user@example.org\\n";\n', char_delay=0.08)
         time.sleep(1.0)
         qmp.type_text('"Synthetic secret  : token=demo_placeholder_9999\\n";\n', char_delay=0.08)
+        time.sleep(1.0)
+        qmp.type_text('"Synthetic quoted  : password=\'demo_quoted_9999\'\\n";\n', char_delay=0.08)
         time.sleep(1.0)
         qmp.type_text('"Non-sensitive     : Shrine 640x480 16-color VGA\\n\\n";\n', char_delay=0.08)
         time.sleep(2.0)
@@ -403,7 +405,7 @@ def run_e2e(qmp_sock: str, relay_url: str, artifacts_dir: Path, src_dir: Path, m
         uploaded_copy = artifacts_dir / "04-uploaded-redacted.png"
         uploaded_copy.write_bytes(uploaded_src.read_bytes())
 
-        proof = verify_uploaded_png(uploaded_copy, before_img, expected_redacts_min=2, record=rec)
+        proof = verify_uploaded_png(uploaded_copy, before_img, expected_redacts_min=3, record=rec)
         print(f"[e2e] PNG & redaction verification PASSED: {json.dumps(proof)}", flush=True)
 
         # Capture screenshot of the native put.gd DolDoc UI!

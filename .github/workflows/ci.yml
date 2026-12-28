@@ -20,6 +20,19 @@ jobs:
         run: python3 -m unittest discover -s relay -p 'test_*.py' -v
       - name: Compile-check Python runner scripts
         run: python3 -m py_compile relay/putgd_relay.py relay/test_relay.py container/entrypoint.py container/qmp_driver.py
+      - name: Check HolyC sources for bare DolDoc dollar delimiters
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          for p in sorted(Path("src").glob("*.HC")):
+              text = p.read_text(encoding="utf-8")
+              # Any single '$' (not paired as '$$') breaks TempleOS LexDocRead/PrsDollarCmd
+              stripped = text.replace("$$", "")
+              if "$" in stripped:
+                  raise SystemExit(f"{p}: found bare single dollar character (must be paired or 0x24)")
+              print(f"OK {p}")
+          PY
       - name: Validate bundled Shrine PNG screenshots
         run: |
           python3 - <<'PY'

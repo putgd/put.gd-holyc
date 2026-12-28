@@ -5,18 +5,41 @@
 
 #include "::/Adam/Net/Socket"
 
+#define PUTGD_DLR          0x24
+#define PUTGD_MAX_HOST_LEN 127
+#define PUTGD_MAX_PATH_LEN 127
+#define PUTGD_MAX_URL_LEN  255
+
 U8 putgd_upload_host[128] = "10.0.2.2";
 I64 putgd_upload_port = 8080;
 U8 putgd_upload_path[128] = "/upload";
 U8 putgd_last_url[256] = "";
 
-// Copies plain text into Shrine / TempleOS global clipboard (sys_clip_doc).
+// Prints a string into a DolDoc literally, escaping every 0x24 (dollar) as two 0x24 bytes
+// so untrusted text can never inject DolDoc commands or markup.
+U0 PutGDDocPrintLiteral(CDoc *doc, U8 *s)
+{
+  I64 ch;
+  if (!doc || !s)
+    return;
+  while ((ch = *s++) != 0) {
+    if (ch == PUTGD_DLR)
+      DocPrint(doc, "%c%c", PUTGD_DLR, PUTGD_DLR);
+    else if (ch == '%')
+      DocPrint(doc, "%%");
+    else
+      DocPrint(doc, "%c", ch);
+  }
+}
+
+// Copies plain text into Shrine / TempleOS global clipboard (sys_clip_doc)
+// without interpreting DolDoc commands.
 U0 PutGDCopyToClip(U8 *text)
 {
   if (!text)
     return;
   ClipDel;
-  DocPrint(sys_clip_doc, "%s", text);
+  PutGDDocPrintLiteral(sys_clip_doc, text);
 }
 
 // Plays a cheerful 3-note PC-speaker chime on upload completion.
@@ -29,6 +52,97 @@ U0 PutGDChirp()
   Snd(74);
   Sleep(90);
   Snd;
+}
+
+// Validates an upload host (1..127 chars, safe hostname/IPv4 chars, no CR/LF/spaces/0x24).
+Bool PutGDValidateHost(U8 *host)
+{
+  I64 len, i, ch;
+  if (!host || !host[0])
+    return FALSE;
+  len = StrLen(host);
+  if (len <= 0 || len > PUTGD_MAX_HOST_LEN)
+    return FALSE;
+  for (i = 0; i < len; i++) {
+    ch = host[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+          (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+// Validates an HTTP request path (starts with '/', 1..127 chars, no whitespace/CR/LF/0x24).
+Bool PutGDValidatePath(U8 *path)
+{
+  I64 len, i, ch;
+  if (!path || path[0] != '/')
+    return FALSE;
+  len = StrLen(path);
+  if (len <= 0 || len > PUTGD_MAX_PATH_LEN)
+    return FALSE;
+  for (i = 0; i < len; i++) {
+    ch = path[i];
+    if (ch <= 0x20 || ch >= 0x7F || ch == PUTGD_DLR ||
+        ch == '"' || ch == '\'' || ch == '\\')
+      return FALSE;
+  }
+  return TRUE;
+}
+
+// Validates an HTTP/HTTPS response URL (<=255 chars, printable RFC 3986 subset,
+// no quotes, backslashes, DolDoc 0x24, whitespace, or control chars).
+Bool PutGDValidateUrl(U8 *url)
+{
+  I64 len, i, ch;
+  if (!url || !url[0])
+    return FALSE;
+  if (StrNCmp(url, "http://", 7) != 0 && StrNCmp(url, "https://", 8) != 0)
+    return FALSE;
+  len = StrLen(url);
+  if (len < 10 || len > PUTGD_MAX_URL_LEN)
+    return FALSE;
+  for (i = 0; i < len; i++) {
+    ch = url[i];
+    if (ch <= 0x20 || ch >= 0x7F)
+      return FALSE;
+    if (ch == PUTGD_DLR || ch == '"' || ch == '\'' || ch == '\\' ||
+        ch == '`' || ch == '<' || ch == '>')
+      return FALSE;
+  }
+  return TRUE;
+}
+
+// Escapes src for embedding inside a DolDoc LM="...\"<here>\"..." macro string.
+// Escapes \, ", and dollar (0x24). Rejects control chars or output overflow.
+Bool PutGDEscapeMacroStr(U8 *dst, I64 dst_sz, U8 *src)
+{
+  I64 i = 0, o = 0, ch;
+  if (!dst || dst_sz < 4 || !src)
+    return FALSE;
+  while ((ch = src[i++]) != 0) {
+    if (ch < 0x20 || ch >= 0x7F)
+      return FALSE;
+    if (ch == PUTGD_DLR) {
+      if (o + 2 >= dst_sz)
+        return FALSE;
+      dst[o++] = PUTGD_DLR;
+      dst[o++] = PUTGD_DLR;
+    } else if (ch == '"' || ch == '\\') {
+      if (o + 4 >= dst_sz)
+        return FALSE;
+      dst[o++] = '\\';
+      dst[o++] = '\\';
+      dst[o++] = '\\';
+      dst[o++] = ch(U8);
+    } else {
+      if (o + 1 >= dst_sz)
+        return FALSE;
+      dst[o++] = ch(U8);
+    }
+  }
+  dst[o] = 0;
+  return TRUE;
 }
 
 // Parses dotted-quad IPv4 literal into network byte order U32 (matches inet_aton).
@@ -141,7 +255,9 @@ static Bool PutGDSendAll(I64 sock, U8 *data, I64 len)
           Sleep(1);
         wait_loops++;
       }
-      if (ts->state != TCP_STATE_ESTABLISHED)
+      if (ts->state == TCP_STATE_CLOSED)
+        return FALSE;
+      if (off < len && ts->state != TCP_STATE_ESTABLISHED)
         return FALSE;
     } else {
       Yield;
@@ -154,7 +270,7 @@ static Bool PutGDSendAll(I64 sock, U8 *data, I64 len)
 }
 
 // Uploads raw PNG bytes via HTTP/1.0 POST over SnailNet.
-// Writes returned URL into url_out, copies it to sys_clip_doc, and chirps.
+// Writes validated returned URL into url_out, copies it to sys_clip_doc, and chirps.
 // Returns 0 on success, negative error code on failure.
 I64 PutGDUploadPng(U8 *png_data, I64 png_len, I64 redact_cnt,
     U8 *url_out, I64 url_out_sz,
@@ -165,8 +281,11 @@ I64 PutGDUploadPng(U8 *png_data, I64 png_len, I64 redact_cnt,
   U8 *path = putgd_upload_path;
   U8 hdr[512];
   U8 line[256];
+  U8 raw_body[PUTGD_MAX_URL_LEN + 16];
+  U8 extra_ch;
   I64 sock, rc, status_code = -1, content_len = -1;
-  I64 body_got = 0, want, got;
+  I64 body_got = 0, max_read, max_url, want, got;
+  Bool truncated = FALSE;
   U8 *delim;
 
   if (host_override && host_override[0])
@@ -180,6 +299,11 @@ I64 PutGDUploadPng(U8 *png_data, I64 png_len, I64 redact_cnt,
     return -1;
 
   url_out[0] = 0;
+
+  // Enforce strict bounds before formatting HTTP request header into hdr[512]
+  if (!PutGDValidateHost(host) || !PutGDValidatePath(path) ||
+      port < 1 || port > 65535)
+    return -100;
 
   sock = PutGDConnect(host, port(U16));
   if (sock < 0)
@@ -242,33 +366,56 @@ I64 PutGDUploadPng(U8 *png_data, I64 png_len, I64 redact_cnt,
     }
   }
 
-  // Read response body (uploaded URL)
-  want = url_out_sz - 1;
+  // Enforce strict URL size limit (never exceed putgd_last_url[256] or url_out_sz)
+  max_url = url_out_sz - 1;
+  if (max_url > PUTGD_MAX_URL_LEN)
+    max_url = PUTGD_MAX_URL_LEN;
+
+  max_read = sizeof(raw_body) - 1;
+  if (content_len > max_read) {
+    close(sock);
+    return -108;
+  }
+
+  want = max_read;
   if (content_len >= 0 && content_len < want)
     want = content_len;
 
   while (body_got < want) {
-    got = recv(sock, url_out + body_got, want - body_got, 0);
+    got = recv(sock, raw_body + body_got, want - body_got, 0);
     if (got <= 0)
       break;
     body_got += got;
   }
-  url_out[body_got] = 0;
+
+  // If Content-Length was omitted and buffer filled completely, detect overflow
+  if (content_len < 0 && body_got == want) {
+    if (recv(sock, &extra_ch, 1, 0) > 0)
+      truncated = TRUE;
+  }
+  raw_body[body_got] = 0;
+  close(sock);
+
+  if (truncated)
+    return -108;
 
   // Trim trailing whitespace / CR / LF
   while (body_got > 0 &&
-         (url_out[body_got - 1] == '\n' || url_out[body_got - 1] == '\r' ||
-          url_out[body_got - 1] == ' '  || url_out[body_got - 1] == '\t')) {
-    url_out[--body_got] = 0;
+         (raw_body[body_got - 1] == '\n' || raw_body[body_got - 1] == '\r' ||
+          raw_body[body_got - 1] == ' '  || raw_body[body_got - 1] == '\t')) {
+    raw_body[--body_got] = 0;
   }
-
-  close(sock);
 
   if (body_got == 0)
     return -107;
+  if (body_got > max_url)
+    return -108;
+  if (!PutGDValidateUrl(raw_body))
+    return -109;
 
-  StrCpy(putgd_last_url, url_out);
-  PutGDCopyToClip(url_out);
+  StrCpy(url_out, raw_body);
+  StrCpy(putgd_last_url, raw_body);
+  PutGDCopyToClip(raw_body);
   PutGDChirp();
   return 0;
 }

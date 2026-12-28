@@ -19,6 +19,7 @@ import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -81,6 +82,56 @@ def extract_url_from_response(raw_body: bytes, fallback_url: str) -> str:
     return fallback_url
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if parsed.port is not None:
+        port = parsed.port
+    elif scheme == "https":
+        port = 443
+    elif scheme == "http":
+        port = 80
+    else:
+        port = -1
+    return scheme, host, port
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject scheme downgrades and cross-origin redirects when credentials are configured."""
+
+    def __init__(
+        self,
+        initial_url: str,
+        auth_header: str | None,
+        allow_insecure: bool,
+    ) -> None:
+        self._initial_origin = _origin(initial_url)
+        self._auth_header = auth_header
+        self._allow_insecure = allow_insecure
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        target_origin = _origin(target)
+        if target_origin[0] != "https":
+            if not (self._allow_insecure and target_origin[0] == "http" and self._initial_origin[0] == "http"):
+                raise ValueError(f"Refusing non-HTTPS redirect target: {target_origin[0]}")
+        if target_origin != self._initial_origin and self._auth_header:
+            raise ValueError("Refusing cross-origin redirect with configured credentials")
+        redirected = super().redirect_request(req, fp, code, msg, headers, target)
+        if redirected is not None and target_origin != self._initial_origin and self._auth_header:
+            redirected.remove_header(self._auth_header)
+        return redirected
+
+
 def forward_upload(
     data: bytes,
     filename: str,
@@ -89,8 +140,16 @@ def forward_upload(
     auth_header: str | None,
     auth_value: str | None,
     timeout: float = 30.0,
+    allow_insecure: bool = False,
 ) -> str:
     """Forward a PNG payload over HTTPS to an upstream uploader."""
+    parsed = urllib.parse.urlsplit(forward_url)
+    scheme = parsed.scheme.lower()
+    if scheme != "https" and not (allow_insecure and scheme == "http"):
+        raise ValueError(f"Forward URL must use https:// (got {scheme or 'missing scheme'})")
+    if not parsed.hostname:
+        raise ValueError("Forward URL is missing a hostname")
+
     headers: dict[str, str] = {"User-Agent": "put.gd-holyc-relay/1.0"}
     if auth_header and auth_value:
         headers[auth_header] = auth_value
@@ -116,7 +175,14 @@ def forward_upload(
         raise ValueError(f"Unsupported forward mode: {forward_mode}")
 
     req = urllib.request.Request(forward_url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(
+            initial_url=forward_url,
+            auth_header=auth_header if auth_value else None,
+            allow_insecure=allow_insecure,
+        )
+    )
+    with opener.open(req, timeout=timeout) as resp:
         resp_body = resp.read()
         fallback = forward_url.split("?", 1)[0] if mode == "s3-put" else forward_url
         return extract_url_from_response(resp_body, fallback)
@@ -133,6 +199,7 @@ class RelayState:
         forward_mode: str = "raw",
         auth_header: str | None = None,
         auth_value: str | None = None,
+        allow_insecure_forward: bool = False,
     ) -> None:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +210,7 @@ class RelayState:
         self.forward_mode = forward_mode
         self.auth_header = auth_header
         self.auth_value = auth_value
+        self.allow_insecure_forward = allow_insecure_forward
         self.lock = threading.Lock()
         self.uploads: list[dict[str, Any]] = []
 
@@ -260,6 +328,7 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                     forward_mode=self.state.forward_mode,
                     auth_header=self.state.auth_header,
                     auth_value=self.state.auth_value,
+                    allow_insecure=self.state.allow_insecure_forward,
                 )
                 forwarded = True
             except (urllib.error.URLError, ValueError, OSError) as exc:
@@ -323,6 +392,11 @@ def main() -> int:
         default=os.environ.get("PUTGD_RELAY_AUTH_HEADER", "Authorization"),
         help="HTTP header name for upstream auth (value read from PUTGD_RELAY_AUTH_VALUE env)",
     )
+    parser.add_argument(
+        "--allow-insecure-forward",
+        action="store_true",
+        help="Allow plain HTTP --forward-url (testing only; HTTPS is required by default)",
+    )
     args = parser.parse_args()
 
     public_base = args.public_base or f"http://10.0.2.2:{args.port}"
@@ -336,6 +410,7 @@ def main() -> int:
         forward_mode=args.forward_mode,
         auth_header=args.auth_header if auth_value else None,
         auth_value=auth_value,
+        allow_insecure_forward=args.allow_insecure_forward,
     )
     server = create_server(args.host, args.port, state)
     print(f"[relay] listening on http://{args.host}:{args.port} (output={args.output_dir})", flush=True)
