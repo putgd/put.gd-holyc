@@ -138,25 +138,30 @@ def wait_for_qmp(sock_path: str, timeout: float = 60.0) -> QmpClient:
     raise RuntimeError(f"Timed out waiting for QMP socket {sock_path}: {last_err}")
 
 
-def wait_for_graphical_boot(qmp: QmpClient, scratch_dir: Path, timeout: float = 120.0) -> Image.Image:
-    """Wait until Shrine reaches its 640x480 16-color VGA desktop and stabilizes."""
+def wait_for_graphical_boot(qmp: QmpClient, scratch_dir: Path, timeout: float = 150.0) -> Image.Image:
+    """Wait until Shrine finishes Once.HC boot (PalUbuntu palette + DHCP prompt ready)."""
     deadline = time.monotonic() + timeout
     probe = scratch_dir / "_boot_probe.png"
-    seen_vga = False
+    seen_ready = False
     while time.monotonic() < deadline:
         img = qmp.screendump(probe)
         w, h = img.size
         colors = img.getcolors(maxcolors=256)
         unique_colors = len(colors) if colors is not None else 256
-        # Shrine VGA mode is 640x480 and draws multiple UI colors once booted
-        if w == 640 and h == 480 and unique_colors >= 4:
-            if seen_vga:
+        # Before Once.HC runs PalUbuntu.HC, TempleOS background is pure white (255,255,255).
+        # Once PalUbuntu.HC + Netcfg finish, the background is warm off-white (~236,236,236)
+        # and at least 6 distinct colors are rendered on the desktop.
+        bg_px = img.getpixel((100, 360))
+        ubuntu_palette_active = (200 <= bg_px[0] <= 248 and 200 <= bg_px[1] <= 248 and 200 <= bg_px[2] <= 248)
+        if w == 640 and h == 480 and ubuntu_palette_active and unique_colors >= 6:
+            if seen_ready:
                 return img
-            seen_vga = True
+            seen_ready = True
             time.sleep(3.0)
         else:
+            seen_ready = False
             time.sleep(2.0)
-    raise RuntimeError("Timed out waiting for Shrine 640x480 VGA desktop")
+    raise RuntimeError("Timed out waiting for Shrine 640x480 VGA desktop (PalUbuntu + Netcfg)")
 
 
 def fetch_relay_status(relay_url: str) -> dict[str, Any]:
@@ -260,8 +265,9 @@ def verify_uploaded_png(
 class MfaClient:
     """Minimalist File Access (Mfa) client over QEMU COM1 TCP socket (port 7770)."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 7770, timeout: float = 30.0) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 7770, timeout: float = 45.0) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(timeout)
         self.sock.connect((host, port))
 
@@ -308,11 +314,13 @@ class MfaClient:
         data = local_path.read_bytes()
         self.ping()
         self._send_line("P" + guest_path)
+        time.sleep(0.05)
         self._send_line("S" + str(len(data)))
-        chunk_size = 16
+        time.sleep(0.1)
+        chunk_size = 8
         for off in range(0, len(data), chunk_size):
             self.sock.sendall(data[off : off + chunk_size])
-            time.sleep(0.004)
+            time.sleep(0.006)
         # Confirm Mfa finished writing and returned to command loop
         self.ping()
 

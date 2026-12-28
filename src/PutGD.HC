@@ -27,8 +27,8 @@ static CDC *putgd_cur_dc = NULL;
 static I64 putgd_cur_crop_x = 0;
 static I64 putgd_cur_crop_y = 0;
 static I64 putgd_cur_redacts = 0;
-static CPutGDRect putgd_pending_boxes[PUTGD_MAX_REDACT_BOXES];
-static I64 putgd_pending_box_cnt = 0;
+static U8 *putgd_pending_mask = NULL;
+static I64 putgd_pending_mask_len = 0;
 static I64 putgd_pending_span_cnt = 0;
 static Bool putgd_pending_applied = FALSE;
 static U8 putgd_status_msg[384] = "Ready. Capture a screen or region to begin.";
@@ -45,12 +45,77 @@ U0 PutGDFreeCurrent()
     DCDel(putgd_cur_dc);
     putgd_cur_dc = NULL;
   }
+  if (putgd_pending_mask) {
+    Free(putgd_pending_mask);
+    putgd_pending_mask = NULL;
+  }
   putgd_cur_crop_x = 0;
   putgd_cur_crop_y = 0;
   putgd_cur_redacts = 0;
-  putgd_pending_box_cnt = 0;
+  putgd_pending_mask_len = 0;
   putgd_pending_span_cnt = 0;
   putgd_pending_applied = FALSE;
+}
+
+// Captures the full screen and snapshots the live CDoc redaction cell mask
+// immediately in one step so subsequent Quick Redact always matches capture pixels.
+static Bool PutGDCaptureCurrentScreen()
+{
+  CDC *dc;
+  U8 *mask;
+  I64 mask_len, spans;
+
+  PutGDFreeCurrent();
+  dc = PutGDCaptureScreen();
+  if (!dc)
+    return FALSE;
+
+  mask_len = TEXT_ROWS * TEXT_COLS;
+  mask = MAlloc(mask_len);
+  if (!mask) {
+    DCDel(dc);
+    return FALSE;
+  }
+  spans = PutGDScanQuickRedactMask(mask, mask_len);
+
+  putgd_cur_dc = dc;
+  putgd_cur_crop_x = 0;
+  putgd_cur_crop_y = 0;
+  putgd_pending_mask = mask;
+  putgd_pending_mask_len = mask_len;
+  putgd_pending_span_cnt = spans;
+  putgd_pending_applied = FALSE;
+  return TRUE;
+}
+
+// Interactive region capture that also snapshots the capture-time CDoc cell mask.
+static Bool PutGDCaptureCurrentRegion()
+{
+  CDC *dc;
+  U8 *mask;
+  I64 cx = 0, cy = 0, mask_len, spans;
+
+  PutGDFreeCurrent();
+  dc = PutGDCaptureRegionInteractive(&cx, &cy);
+  if (!dc)
+    return FALSE;
+
+  mask_len = TEXT_ROWS * TEXT_COLS;
+  mask = MAlloc(mask_len);
+  if (!mask) {
+    DCDel(dc);
+    return FALSE;
+  }
+  spans = PutGDScanQuickRedactMask(mask, mask_len);
+
+  putgd_cur_dc = dc;
+  putgd_cur_crop_x = cx;
+  putgd_cur_crop_y = cy;
+  putgd_pending_mask = mask;
+  putgd_pending_mask_len = mask_len;
+  putgd_pending_span_cnt = spans;
+  putgd_pending_applied = FALSE;
+  return TRUE;
 }
 
 U0 PutGDEditSettings()
@@ -80,25 +145,32 @@ U0 PutGDEditSettings()
 I64 PutGDCaptureAndUpload(Bool do_redact = TRUE,
     U8 *host_override = NULL, I64 port_override = 0, U8 *path_override = NULL)
 {
-  CDC *dc;
   U8 *png_buf = NULL;
   I64 png_len = 0, rc = 0, redacts = 0;
   U8 shot_path[128];
   U8 url_buf[256];
 
-  dc = PutGDCaptureScreen();
-  if (!dc)
+  // Snapshot capture pixels AND live CDoc redaction cell mask together immediately
+  if (!PutGDCaptureCurrentScreen())
     return -1;
 
-  if (do_redact)
-    redacts = PutGDQuickRedact(dc, 0, 0);
-
-  if (!PutGDEncodePng(dc, &png_buf, &png_len)) {
-    DCDel(dc);
-    return -2;
+  if (do_redact) {
+    putgd_last_box_cnt = 0;
+    redacts = PutGDApplyRedactMask(putgd_cur_dc, putgd_pending_mask,
+                                   putgd_pending_mask_len, 0, 0);
+    putgd_pending_applied = TRUE;
+    putgd_cur_redacts = redacts;
   }
 
-  PutGDNextShotPath(shot_path, sizeof(shot_path));
+  if (!PutGDEncodePng(putgd_cur_dc, &png_buf, &png_len))
+    return -2;
+
+  if (!PutGDNextShotPath(shot_path, sizeof(shot_path))) {
+    Free(png_buf);
+    StrCpy(putgd_status_msg, "Failed to allocate unused screenshot filename.");
+    return -3;
+  }
+
   FileWrite(shot_path, png_buf, png_len);
   "put.gd: PNG %d bytes (%d redacted) -> uploading...\n", png_len, redacts;
 
@@ -107,24 +179,16 @@ I64 PutGDCaptureAndUpload(Bool do_redact = TRUE,
   Free(png_buf);
 
   if (rc == 0) {
-    PutGDRecordHistory(dc, shot_path, url_buf, redacts);
+    PutGDRecordHistory(putgd_cur_dc, shot_path, url_buf, redacts);
     StrPrint(putgd_status_msg, "Uploaded %d B (%d redacted) -> URL copied!",
              png_len, redacts);
     "put.gd: uploaded -> %s\n", url_buf;
   } else {
-    PutGDRecordHistory(dc, shot_path, "", redacts);
+    PutGDRecordHistory(putgd_cur_dc, shot_path, "", redacts);
     StrPrint(putgd_status_msg, "Saved %s (upload err %d)", shot_path, rc);
     "put.gd: upload failed (rc=%d), saved %s\n", rc, shot_path;
   }
 
-  PutGDFreeCurrent();
-  putgd_cur_dc = dc;
-  putgd_cur_redacts = redacts;
-  putgd_pending_applied = do_redact;
-  if (!do_redact) {
-    putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
-      putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
-  }
   return rc;
 }
 
@@ -205,14 +269,7 @@ U0 PutGD()
     switch (act) {
       case PUTGD_ACT_CAPTURE_SCREEN:
         Sleep(120);
-        PutGDFreeCurrent();
-        putgd_cur_dc = PutGDCaptureScreen();
-        if (putgd_cur_dc) {
-          // Snapshot live CDoc redaction boxes at capture time so later Quick Redact
-          // always matches the exact pixels in putgd_cur_dc even if windows move/close.
-          putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
-            putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
-          putgd_pending_applied = FALSE;
+        if (PutGDCaptureCurrentScreen()) {
           StrPrint(putgd_status_msg, "Captured %dx%d screen (%d redactable span(s)).",
                    putgd_cur_dc->width, putgd_cur_dc->height, putgd_pending_span_cnt);
         } else
@@ -221,13 +278,7 @@ U0 PutGD()
 
       case PUTGD_ACT_CAPTURE_REGION:
         Sleep(120);
-        PutGDFreeCurrent();
-        putgd_cur_dc = PutGDCaptureRegionInteractive(&putgd_cur_crop_x, &putgd_cur_crop_y);
-        if (putgd_cur_dc) {
-          putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
-            putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt,
-            putgd_cur_crop_x, putgd_cur_crop_y);
-          putgd_pending_applied = FALSE;
+        if (PutGDCaptureCurrentRegion()) {
           StrPrint(putgd_status_msg, "Captured %dx%d region at (%d,%d).",
                    putgd_cur_dc->width, putgd_cur_dc->height,
                    putgd_cur_crop_x, putgd_cur_crop_y);
@@ -238,22 +289,19 @@ U0 PutGD()
       case PUTGD_ACT_QUICK_REDACT:
         if (!putgd_cur_dc) {
           Sleep(120);
-          putgd_cur_dc = PutGDCaptureScreen();
-          if (putgd_cur_dc) {
-            putgd_pending_span_cnt = PutGDScanQuickRedactBoxes(
-              putgd_pending_boxes, PUTGD_MAX_REDACT_BOXES, &putgd_pending_box_cnt, 0, 0);
-            putgd_pending_applied = FALSE;
-          }
+          PutGDCaptureCurrentScreen();
         }
         if (putgd_cur_dc) {
           if (putgd_pending_applied) {
             StrCpy(putgd_status_msg, "Quick Redact already applied to current capture.");
           } else {
             putgd_last_box_cnt = 0;
-            hits = PutGDApplyRedactBoxes(putgd_cur_dc, putgd_pending_boxes, putgd_pending_box_cnt);
+            hits = PutGDApplyRedactMask(putgd_cur_dc, putgd_pending_mask,
+                                        putgd_pending_mask_len,
+                                        putgd_cur_crop_x, putgd_cur_crop_y);
             putgd_pending_applied = TRUE;
             putgd_cur_redacts += hits;
-            StrPrint(putgd_status_msg, "Quick Redact covered %d box(es) from capture.", hits);
+            StrPrint(putgd_status_msg, "Quick Redact covered %d run(s) from capture.", hits);
           }
         }
         break;
@@ -261,7 +309,7 @@ U0 PutGD()
       case PUTGD_ACT_MANUAL_REDACT:
         if (!putgd_cur_dc) {
           Sleep(120);
-          putgd_cur_dc = PutGDCaptureScreen();
+          PutGDCaptureCurrentScreen();
         }
         if (putgd_cur_dc) {
           boxes = PutGDRedactInteractive(putgd_cur_dc);
@@ -273,23 +321,27 @@ U0 PutGD()
       case PUTGD_ACT_UPLOAD:
         if (!putgd_cur_dc) {
           Sleep(120);
-          putgd_cur_dc = PutGDCaptureScreen();
+          PutGDCaptureCurrentScreen();
         }
         if (putgd_cur_dc) {
           png_buf = NULL;
           png_len = 0;
           if (PutGDEncodePng(putgd_cur_dc, &png_buf, &png_len)) {
-            PutGDNextShotPath(shot_path, sizeof(shot_path));
-            FileWrite(shot_path, png_buf, png_len);
-            rc = PutGDUploadPng(png_buf, png_len, putgd_cur_redacts,
-                                url_buf, sizeof(url_buf));
-            Free(png_buf);
-            if (rc == 0) {
-              PutGDRecordHistory(putgd_cur_dc, shot_path, url_buf, putgd_cur_redacts);
-              StrPrint(putgd_status_msg, "Uploaded %d B -> copied URL to clipboard!", png_len);
+            if (!PutGDNextShotPath(shot_path, sizeof(shot_path))) {
+              Free(png_buf);
+              StrCpy(putgd_status_msg, "Failed to allocate unused screenshot filename.");
             } else {
-              PutGDRecordHistory(putgd_cur_dc, shot_path, "", putgd_cur_redacts);
-              StrPrint(putgd_status_msg, "Saved %s (SnailNet upload err %d)", shot_path, rc);
+              FileWrite(shot_path, png_buf, png_len);
+              rc = PutGDUploadPng(png_buf, png_len, putgd_cur_redacts,
+                                  url_buf, sizeof(url_buf));
+              Free(png_buf);
+              if (rc == 0) {
+                PutGDRecordHistory(putgd_cur_dc, shot_path, url_buf, putgd_cur_redacts);
+                StrPrint(putgd_status_msg, "Uploaded %d B -> copied URL to clipboard!", png_len);
+              } else {
+                PutGDRecordHistory(putgd_cur_dc, shot_path, "", putgd_cur_redacts);
+                StrPrint(putgd_status_msg, "Saved %s (SnailNet upload err %d)", shot_path, rc);
+              }
             }
           } else {
             StrCpy(putgd_status_msg, "PNG encoding failed.");

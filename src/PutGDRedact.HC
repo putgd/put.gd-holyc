@@ -7,6 +7,7 @@
 #define PUTGD_REDACT_HC
 
 #define PUTGD_MAX_REDACT_BOXES 128
+#define PUTGD_CELL_MASK_LEN    (TEXT_ROWS * TEXT_COLS)
 
 class CPutGDRect {
   I64 x, y, w, h;
@@ -107,15 +108,18 @@ U0 PutGDRedactRect(CDC *dc, I64 x, I64 y, I64 w, I64 h, U8 fill_color = BLACK)
   }
 }
 
-// Collects visible glyph-cell runs for a matched character span [col_start..col_end)
-// on screen row scr_row into out_boxes, checking window bounds and gr.win_z_buf.
-static I64 PutGDCollectVisibleCells(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_boxes,
-    CTask *task, I64 scr_row, I64 col_start, I64 col_end, I64 crop_x, I64 crop_y)
+// Marks visible glyph cells for a matched character span [col_start..col_end)
+// on screen row scr_row in cell_mask, checking window bounds and gr.win_z_buf.
+// Uses a full-screen cell mask (TEXT_ROWS * TEXT_COLS) so no detected secret
+// cell can ever be dropped regardless of how many matches appear on screen.
+static I64 PutGDMarkVisibleCells(U8 *cell_mask, I64 mask_len,
+    CTask *task, I64 scr_row, I64 col_start, I64 col_end)
 {
-  I64 c, run_start = -1, spans = 0;
-  I64 px, py, pw, ph;
+  I64 c, marked = 0, idx;
   Bool vis;
 
+  if (!cell_mask || mask_len < (TEXT_ROWS * TEXT_COLS))
+    return 0;
   if (scr_row < task->win_top || scr_row > task->win_bottom)
     return 0;
   if (scr_row < 0 || scr_row >= TEXT_ROWS)
@@ -132,41 +136,28 @@ static I64 PutGDCollectVisibleCells(CPutGDRect *out_boxes, I64 *box_cnt, I64 max
   if (col_end <= col_start)
     return 0;
 
-  for (c = col_start; c <= col_end; c++) {
+  for (c = col_start; c < col_end; c++) {
     vis = FALSE;
-    if (c < col_end) {
-      if (!gr.win_z_buf)
-        vis = TRUE;
-      else if (gr.win_z_buf[scr_row * TEXT_COLS + c] == task->win_z_num)
-        vis = TRUE;
-    }
+    if (!gr.win_z_buf)
+      vis = TRUE;
+    else if (gr.win_z_buf[scr_row * TEXT_COLS + c] == task->win_z_num)
+      vis = TRUE;
 
     if (vis) {
-      if (run_start < 0)
-        run_start = c;
-    } else if (run_start >= 0) {
-      px = run_start * FONT_WIDTH - crop_x;
-      py = scr_row * FONT_HEIGHT - crop_y;
-      pw = (c - run_start) * FONT_WIDTH;
-      ph = FONT_HEIGHT;
-      if (*box_cnt < max_boxes) {
-        out_boxes[*box_cnt].x = px;
-        out_boxes[*box_cnt].y = py;
-        out_boxes[*box_cnt].w = pw;
-        out_boxes[*box_cnt].h = ph;
-        (*box_cnt)++;
+      idx = scr_row * TEXT_COLS + c;
+      if (idx >= 0 && idx < mask_len) {
+        cell_mask[idx] = 1;
+        marked++;
       }
-      spans++;
-      run_start = -1;
     }
   }
-  return spans;
+  return marked;
 }
 
-// Scans a single string for email addresses and secret tokens, recording
-// their visible glyph-cell rectangles into out_boxes. Returns number of sensitive spans.
-static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_boxes,
-    CTask *task, U8 *s, I64 base_col, I64 scr_row, I64 crop_x, I64 crop_y)
+// Scans a single string for email addresses and secret tokens, marking
+// every visible glyph cell in cell_mask. Returns number of sensitive spans.
+static I64 PutGDScanLineToMask(U8 *cell_mask, I64 mask_len,
+    CTask *task, U8 *s, I64 base_col, I64 scr_row)
 {
   I64 len = StrLen(s);
   I64 i = 0, hits = 0;
@@ -203,8 +194,8 @@ static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_box
         }
       }
       if (l < i && tld_ok && s[i + 1] != '.' && s[i + 1] != '-') {
-        if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
-              base_col + l, base_col + r, crop_x, crop_y) > 0)
+        if (PutGDMarkVisibleCells(cell_mask, mask_len, task, scr_row,
+              base_col + l, base_col + r) > 0)
           hits++;
         i = r;
         matched = TRUE;
@@ -231,8 +222,8 @@ static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_box
         while (r < len && PutGDIsTokenChar(s[r]))
           r++;
         if ((r - (i + pref_len)) >= 8) {
-          if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
-                base_col + i, base_col + r, crop_x, crop_y) > 0)
+          if (PutGDMarkVisibleCells(cell_mask, mask_len, task, scr_row,
+                base_col + i, base_col + r) > 0)
             hits++;
           i = r;
           matched = TRUE;
@@ -248,8 +239,8 @@ static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_box
         while (r < len && PutGDIsTokenChar(s[r]))
           r++;
         if ((r - v) >= 8) {
-          if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
-                base_col + v, base_col + r, crop_x, crop_y) > 0)
+          if (PutGDMarkVisibleCells(cell_mask, mask_len, task, scr_row,
+                base_col + v, base_col + r) > 0)
             hits++;
           i = r;
           matched = TRUE;
@@ -286,8 +277,8 @@ static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_box
               r++;
           }
           if ((r - v) >= 4) {
-            if (PutGDCollectVisibleCells(out_boxes, box_cnt, max_boxes, task, scr_row,
-                  base_col + v, base_col + r, crop_x, crop_y) > 0)
+            if (PutGDMarkVisibleCells(cell_mask, mask_len, task, scr_row,
+                  base_col + v, base_col + r) > 0)
               hits++;
             i = r;
             if (quote_ch && i < len && s[i] == quote_ch)
@@ -306,22 +297,21 @@ static I64 PutGDScanLineToBoxes(CPutGDRect *out_boxes, I64 *box_cnt, I64 max_box
 }
 
 // Ring-0 DolDoc (CDoc) scanner: walks every visible Core0 task's live CDoc
-// entries and records the crop-relative bounding boxes of detected emails and
-// secret tokens into out_boxes. Returns the number of sensitive spans detected.
-I64 PutGDScanQuickRedactBoxes(CPutGDRect *out_boxes, I64 max_boxes,
-    I64 *out_box_cnt, I64 crop_x = 0, I64 crop_y = 0)
+// entries and marks every detected sensitive screen cell in cell_mask
+// (TEXT_ROWS * TEXT_COLS bytes). Returns the number of sensitive spans detected.
+I64 PutGDScanQuickRedactMask(U8 *cell_mask, I64 mask_len)
 {
   CTask *task, *start_task;
   CDoc *doc;
   CDocEntry *e;
   Bool unlock;
-  I64 guard = 0, total_hits = 0, box_cnt = 0;
+  I64 guard = 0, total_hits = 0;
   I64 scr_row, base_col;
 
-  if (out_box_cnt)
-    *out_box_cnt = 0;
-  if (!out_boxes || max_boxes <= 0)
+  if (!cell_mask || mask_len < (TEXT_ROWS * TEXT_COLS))
     return 0;
+
+  MemSet(cell_mask, 0, TEXT_ROWS * TEXT_COLS);
 
   start_task = task = sys_winmgr_task;
   if (!task)
@@ -345,8 +335,8 @@ I64 PutGDScanQuickRedactBoxes(CPutGDRect *out_boxes, I64 max_boxes,
                       (e->y - doc->top_line_num);
             base_col = task->win_left + (task->scroll_x >> 3) +
                        (e->x - doc->line_start_col);
-            total_hits += PutGDScanLineToBoxes(out_boxes, &box_cnt, max_boxes,
-                            task, e->tag, base_col, scr_row, crop_x, crop_y);
+            total_hits += PutGDScanLineToMask(cell_mask, mask_len,
+                            task, e->tag, base_col, scr_row);
           }
           e = e->next;
         }
@@ -358,40 +348,65 @@ I64 PutGDScanQuickRedactBoxes(CPutGDRect *out_boxes, I64 max_boxes,
     task = task->next_task;
   } while (task && task != start_task);
 
-  if (out_box_cnt)
-    *out_box_cnt = box_cnt;
   return total_hits;
 }
 
-// Applies a previously snapshotted list of redaction boxes onto dc.
-// Returns the number of boxes that intersected dc.
-I64 PutGDApplyRedactBoxes(CDC *dc, CPutGDRect *boxes, I64 box_cnt)
+// Applies a full-screen redaction cell mask onto dc (adjusted by crop_x, crop_y).
+// Every marked cell is painted unconditionally; returns the number of painted runs.
+I64 PutGDApplyRedactMask(CDC *dc, U8 *cell_mask, I64 mask_len,
+    I64 crop_x = 0, I64 crop_y = 0)
 {
-  I64 i, applied = 0, prev_cnt;
-  if (!dc || !dc->body || !boxes || box_cnt <= 0)
+  I64 r, c, run_start, painted = 0;
+  I64 px, py, pw, ph, x0, y0, x1, y1;
+
+  if (!dc || !dc->body || !cell_mask || mask_len < (TEXT_ROWS * TEXT_COLS))
     return 0;
-  for (i = 0; i < box_cnt; i++) {
-    prev_cnt = putgd_last_box_cnt;
-    PutGDRedactRect(dc, boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h, BLACK);
-    if (putgd_last_box_cnt > prev_cnt)
-      applied++;
+
+  for (r = 0; r < TEXT_ROWS; r++) {
+    run_start = -1;
+    for (c = 0; c <= TEXT_COLS; c++) {
+      if (c < TEXT_COLS && cell_mask[r * TEXT_COLS + c]) {
+        if (run_start < 0)
+          run_start = c;
+      } else if (run_start >= 0) {
+        px = run_start * FONT_WIDTH - crop_x;
+        py = r * FONT_HEIGHT - crop_y;
+        pw = (c - run_start) * FONT_WIDTH;
+        ph = FONT_HEIGHT;
+        x0 = ClampI64(px, 0, dc->width);
+        y0 = ClampI64(py, 0, dc->height);
+        x1 = ClampI64(px + pw, 0, dc->width);
+        y1 = ClampI64(py + ph, 0, dc->height);
+        if (x1 > x0 && y1 > y0) {
+          PutGDRedactRect(dc, px, py, pw, ph, BLACK);
+          painted++;
+        }
+        run_start = -1;
+      }
+    }
   }
-  return applied;
+  return painted;
 }
 
 // Ring-0 DolDoc (CDoc) Quick Redact: scans live visible tasks and immediately
-// blacks out detected emails and secret tokens on dc.
+// blacks out every detected email and secret token cell on dc.
 I64 PutGDQuickRedact(CDC *dc, I64 crop_x = 0, I64 crop_y = 0)
 {
-  CPutGDRect boxes[PUTGD_MAX_REDACT_BOXES];
-  I64 box_cnt = 0, hits;
+  U8 *cell_mask;
+  I64 hits, mask_len;
 
   putgd_last_box_cnt = 0;
   if (!dc || !dc->body)
     return 0;
 
-  hits = PutGDScanQuickRedactBoxes(boxes, PUTGD_MAX_REDACT_BOXES, &box_cnt, crop_x, crop_y);
-  PutGDApplyRedactBoxes(dc, boxes, box_cnt);
+  mask_len = TEXT_ROWS * TEXT_COLS;
+  cell_mask = MAlloc(mask_len);
+  if (!cell_mask)
+    return 0;
+
+  hits = PutGDScanQuickRedactMask(cell_mask, mask_len);
+  PutGDApplyRedactMask(dc, cell_mask, mask_len, crop_x, crop_y);
+  Free(cell_mask);
   return hits;
 }
 

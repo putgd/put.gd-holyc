@@ -158,14 +158,24 @@ U0 PutGDOpenHistory()
 
 // Generates next unused sequential local PNG filename under ~/PutGD/ (or B:/PutGD/),
 // skipping any files already present from earlier sessions.
-U0 PutGDNextShotPath(U8 *out_path, I64 out_sz)
+// Returns FALSE if no unused slot exists up to 99999 (never overwrites existing files).
+Bool PutGDNextShotPath(U8 *out_path, I64 out_sz)
 {
-  no_warn out_sz;
+  I64 seq;
+  if (!out_path || out_sz < 32)
+    return FALSE;
   PutGDEnsureDir();
-  do {
-    putgd_shot_seq++;
-    StrPrint(out_path, "%s/shot_%04d.png", PutGDDir(), putgd_shot_seq);
-  } while (FileFind(out_path) && putgd_shot_seq < 99999);
+  seq = putgd_shot_seq;
+  while (seq < 99999) {
+    seq++;
+    StrPrint(out_path, "%s/shot_%04d.png", PutGDDir(), seq);
+    if (!FileFind(out_path)) {
+      putgd_shot_seq = seq;
+      return TRUE;
+    }
+  }
+  out_path[0] = 0;
+  return FALSE;
 }
 
 #endif
