@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run relay unit tests
+        run: python3 -m unittest discover -s relay -p 'test_*.py' -v
+      - name: Compile-check Python runner scripts
+        run: python3 -m py_compile relay/putgd_relay.py relay/test_relay.py container/entrypoint.py container/qmp_driver.py
+      - name: Validate bundled Shrine PNG screenshots
+        run: |
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          sig = b"\x89PNG\r\n\x1a\n"
+          for p in sorted(Path("docs/screenshots").glob("*.png")):
+              data = p.read_bytes()
+              assert data.startswith(sig), f"{p}: bad PNG signature"
+              w, h = struct.unpack(">II", data[16:24])
+              assert (w, h) == (640, 480), f"{p}: expected 640x480, got {(w, h)}"
+              print(f"OK {p}: {w}x{h} ({len(data)} bytes)")
+          PY
